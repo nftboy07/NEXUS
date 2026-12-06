@@ -17,6 +17,7 @@ import redis
 from alerts import AlertSink
 from consumer import Consumer, EVENTS_STREAM, GROUP
 from db import PgWalletStore
+from models import ScoreComponents
 from scoring import compute_score
 from clusters import find_hypotheses
 
@@ -70,10 +71,16 @@ def refresh_scores(store, chain_id: int, log: logging.Logger) -> int:
         lst.sort()
 
     failed = store.failed_tx_counts(chain_id)
+    component_fields = tuple(ScoreComponents.model_fields)
     scored = 0
     for w in sorted(by_wallet):
         s = compute_score(w, chain_id, by_wallet[w], chain_first, failed.get(w))
-        store.upsert_score(w, chain_id, s.score, s.coverage, s.components.model_dump())
+        # same shape as components.model_dump() without the serializer pass
+        components = {
+            f: {"value": getattr(s.components, f).value, "evidence": getattr(s.components, f).evidence}
+            for f in component_fields
+        }
+        store.upsert_score(w, chain_id, s.score, s.coverage, components)
         if s.score is not None:
             scored += 1
     scores_pruned = store.prune_scores(chain_id, list(by_wallet))
@@ -85,7 +92,7 @@ def refresh_scores(store, chain_id: int, log: logging.Logger) -> int:
     for h in hyps:
         store.upsert_relation(
             h.address_a, h.address_b, chain_id,
-            [s.model_dump() for s in h.signals], h.confidence, h.alternatives,
+            [{"kind": s.kind, "evidence": s.evidence} for s in h.signals], h.confidence, h.alternatives,
         )
     relations_pruned = store.prune_relations(chain_id, [(h.address_a, h.address_b) for h in hyps])
     store.commit()

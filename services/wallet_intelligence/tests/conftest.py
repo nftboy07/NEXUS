@@ -88,18 +88,19 @@ class FakeStore:
         self.scores[(address, chain_id)] = {"score": score, "coverage": coverage, "components": components}
 
     def upsert_relation(self, a, b, chain_id, signals, confidence, alternatives):
-        self.relations[tuple(sorted([a, b])) + (chain_id,)] = {
+        self.relations[((a, b) if a < b else (b, a)) + (chain_id,)] = {
             "signals": signals, "confidence": confidence, "alternatives": alternatives,
         }
 
     def prune_scores(self, chain_id, keep):
-        drop = [k for k in self.scores if k[1] == chain_id and k[0] not in set(keep)]
+        keep = set(keep)
+        drop = [k for k in self.scores if k[1] == chain_id and k[0] not in keep]
         for k in drop:
             del self.scores[k]
         return len(drop)
 
     def prune_relations(self, chain_id, keep):
-        keep = {tuple(sorted(p)) for p in keep}
+        keep = {(a, b) if a < b else (b, a) for a, b in keep}
         drop = [k for k in self.relations if k[2] == chain_id and (k[0], k[1]) not in keep]
         for k in drop:
             del self.relations[k]

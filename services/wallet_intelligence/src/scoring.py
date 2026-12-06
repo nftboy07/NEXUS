@@ -13,7 +13,6 @@ coverage (which components contributed) — never a fabricated full score.
 """
 from __future__ import annotations
 
-import statistics
 from typing import Optional
 
 from models import ScoreComponent, ScoreComponents, WalletScore
@@ -80,10 +79,10 @@ def _consistency(rows: list[dict]) -> tuple[Optional[float], dict]:
     if len(blocks) < 3:
         return None, {"reason": "fewer than 3 transfers; no timing pattern", "transfers_observed": len(blocks)}
     gaps = [b2 - b1 for b1, b2 in zip(blocks, blocks[1:])]
-    mean = statistics.mean(gaps)
+    mean = sum(gaps) / len(gaps)
     if mean == 0:
         return 1.0, {"mean_gap_blocks": 0, "transfers_observed": len(blocks)}
-    cv = statistics.pstdev(gaps) / mean
+    cv = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5 / mean
     value = max(0.0, 1.0 - cv)
     return value, {
         "gaps": gaps,

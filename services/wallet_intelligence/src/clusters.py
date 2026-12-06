@@ -43,38 +43,46 @@ class RelationIndex:
     def __init__(self, rows: list[dict]):
         self.inbound: dict[str, list[dict]] = {}
         self.outbound: dict[str, list[dict]] = {}
-        self.direct: dict[frozenset, list[dict]] = {}
+        self.direct: dict[tuple[str, str], list[dict]] = {}
         for r in rows:
             self.inbound.setdefault(r["recipient"], []).append(r)
             self.outbound.setdefault(r["sender"], []).append(r)
-            if r["sender"] != r["recipient"]:
-                self.direct.setdefault(frozenset((r["sender"], r["recipient"])), []).append(r)
+            s, d = r["sender"], r["recipient"]
+            if s != d:
+                self.direct.setdefault((s, d) if s < d else (d, s), []).append(r)
         for v in self.inbound.values():
             v.sort(key=lambda r: int(r["block_number"]))
-        # wallet -> token -> inbound (block, sender), sorted by block
+        # wallet -> token -> inbound (block, sender), sorted by block; the
+        # parallel token_block_nums map keeps the bare block lists _min_gap
+        # bisects on, so they are built once per refresh, not per pair.
         self.token_blocks: dict[str, dict[str, list[tuple[int, str]]]] = {}
+        self.token_block_nums: dict[str, dict[str, list[int]]] = {}
+        self._funders: dict[str, frozenset[str]] = {}
         for w, rs in self.inbound.items():
             tb: dict[str, list[tuple[int, str]]] = {}
             for r in rs:
                 tb.setdefault(r["token"], []).append((int(r["block_number"]), r["sender"]))
             self.token_blocks[w] = tb
+            self.token_block_nums[w] = {t: [b for b, _ in es] for t, es in tb.items()}
+            self._funders[w] = frozenset(r["sender"] for r in rs[:FUNDING_DEPTH])
         self.out_avg: dict[str, tuple[int, float]] = {
             w: (len(rs), sum(int(r["amount"]) for r in rs) / len(rs))
             for w, rs in self.outbound.items()
         }
 
-    def funders(self, w: str) -> set[str]:
-        return {r["sender"] for r in self.inbound.get(w, [])[:FUNDING_DEPTH]}
+    def funders(self, w: str) -> frozenset[str]:
+        return self._funders.get(w, frozenset())
 
 
 def _min_gap(
-    xs: list[tuple[int, str]], ys: list[tuple[int, str]], excluded: set[str], window: int,
+    xs: list[tuple[int, str]], ys: list[tuple[int, str]], ys_blocks: list[int],
+    excluded: set[str], window: int,
 ) -> Optional[int]:
     """Smallest block gap <= window between an inbound to a (xs) and an
-    inbound to b (ys) that came from DIFFERENT senders, neither of which is
-    in `excluded`. One sender paying both wallets is a single event — it is
-    the shared-funding signal, not a second independent one."""
-    ys_blocks = [b for b, _ in ys]
+    inbound to b (ys, with precomputed ys_blocks) that came from DIFFERENT
+    senders, neither of which is in `excluded`. One sender paying both
+    wallets is a single event — it is the shared-funding signal, not a
+    second independent one."""
     best: Optional[int] = None
     for xb, xs_ in xs:
         if xs_ in excluded:
@@ -93,15 +101,54 @@ def _min_gap(
     return best
 
 
-def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[RelationSignal]:
-    signals: list[RelationSignal] = []
-    a_in = idx.inbound.get(a, [])
-    b_in = idx.inbound.get(b, [])
+def _detect(a: str, b: str, idx: RelationIndex, window_blocks: int, hypotheses_only: bool = False):
+    """Which of the four signal kinds exist between a and b, with the raw
+    material needed to build their evidence. Cheap detection runs for every
+    candidate pair; evidence is materialized only for pairs that qualify.
+
+    hypotheses_only: skip the token-window scan when no other kind exists —
+    one kind alone can never reach the 2-signal hypothesis threshold, so the
+    pair is dead regardless of what the scan would find."""
 
     # 1) shared funding source: same sender among both wallets' first inbounds
-    shared = idx.funders(a) & idx.funders(b)
+    fa = idx._funders.get(a)
+    fb = idx._funders.get(b)
+    shared = fa & fb if (fa and fb) else frozenset()
+
+    # 3) direct prior interaction (a->b or b->a transfer exists)
+    direct = idx.direct.get((a, b) if a < b else (b, a), []) if a != b else []
+
+    # 4) similar size pattern across both wallets' outbound activity
+    a_n, a_avg = idx.out_avg.get(a, (0, 0.0))
+    b_n, b_avg = idx.out_avg.get(b, (0, 0.0))
+    pattern = (
+        a_n >= 2 and b_n >= 2 and a_avg > 0
+        and abs(a_avg - b_avg) / a_avg <= SIMILAR_PATTERN_TOLERANCE
+    )
+
+    gaps: dict[str, int] = {}
+    if not hypotheses_only or shared or direct or pattern:
+        # 2) same-token inbound transfers within a block window (both sides),
+        # from distinct senders other than a/b/shared funders, so the evidence
+        # never re-uses the transfers behind signals 1 or 3.
+        a_tb = idx.token_blocks.get(a, {})
+        b_tb = idx.token_blocks.get(b, {})
+        excluded = (shared | {a, b}) if shared else {a, b}
+        for token in a_tb.keys() & b_tb.keys():
+            g = _min_gap(a_tb[token], b_tb[token], idx.token_block_nums[b][token], excluded, window_blocks)
+            if g is not None:
+                gaps[token] = g
+    return shared, gaps, direct, pattern, a_n, a_avg, b_n, b_avg
+
+
+def _materialize(a: str, b: str, idx: RelationIndex, detected, window_blocks: int) -> list[RelationSignal]:
+    shared, gaps, direct, pattern, a_n, a_avg, b_n, b_avg = detected
+    signals: list[RelationSignal] = []
     if shared:
-        evid = [r for r in a_in + b_in if r["sender"] in shared]
+        evid = [
+            r for r in idx.inbound.get(a, []) + idx.inbound.get(b, [])
+            if r["sender"] in shared
+        ]
         signals.append(RelationSignal(
             kind="shared_funding_source",
             evidence={
@@ -109,18 +156,6 @@ def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[Rel
                 "tx_hashes": list(dict.fromkeys(r["tx_hash"] for r in evid))[:10],
             },
         ))
-
-    # 2) same-token inbound transfers within a block window (both sides),
-    # from distinct senders other than a/b/shared funders, so the evidence
-    # never re-uses the transfers behind signals 1 or 3.
-    a_tb = idx.token_blocks.get(a, {})
-    b_tb = idx.token_blocks.get(b, {})
-    excluded = shared | {a, b}
-    gaps = {}
-    for token in sorted(a_tb.keys() & b_tb.keys()):
-        g = _min_gap(a_tb[token], b_tb[token], excluded, window_blocks)
-        if g is not None:
-            gaps[token] = g
     if gaps:
         signals.append(RelationSignal(
             kind="same_token_window",
@@ -131,9 +166,6 @@ def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[Rel
                 "independence": "only inbound pairs from distinct senders, excluding a, b and shared funders",
             },
         ))
-
-    # 3) direct prior interaction (a->b or b->a transfer exists)
-    direct = idx.direct.get(frozenset((a, b)), []) if a != b else []
     if direct:
         signals.append(RelationSignal(
             kind="direct_interaction",
@@ -143,11 +175,7 @@ def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[Rel
                 "count": len(direct),
             },
         ))
-
-    # 4) similar size pattern across both wallets' outbound activity
-    a_n, a_avg = idx.out_avg.get(a, (0, 0.0))
-    b_n, b_avg = idx.out_avg.get(b, (0, 0.0))
-    if a_n >= 2 and b_n >= 2 and a_avg > 0 and abs(a_avg - b_avg) / a_avg <= SIMILAR_PATTERN_TOLERANCE:
+    if pattern:
         signals.append(RelationSignal(
             kind="similar_pattern",
             evidence={
@@ -159,6 +187,10 @@ def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[Rel
             },
         ))
     return signals
+
+
+def _signals(a: str, b: str, idx: RelationIndex, window_blocks: int) -> list[RelationSignal]:
+    return _materialize(a, b, idx, _detect(a, b, idx, window_blocks), window_blocks)
 
 
 def find_signals(
@@ -215,29 +247,46 @@ def candidate_pairs(
         if len(group) > max_group:
             skipped += 1
             return
-        for x, y in combinations(sorted(group), 2):
-            pairs.add((x, y))
+        pairs.update(combinations(sorted(group), 2))
 
     for key in idx.direct:
-        x, y = sorted(key)
-        pairs.add((x, y))
+        pairs.add(key)
 
     by_funder: dict[str, set[str]] = {}
     for w in idx.inbound:
-        for f in idx.funders(w):
+        for f in idx._funders.get(w, ()):
             by_funder.setdefault(f, set()).add(w)
     for g in by_funder.values():
         expand(g)
 
-    # |ba - bb| <= window  =>  bucket(ba), bucket(bb) differ by at most 1
+    # |ba - bb| <= window  =>  bucket(ba), bucket(bb) differ by at most 1.
+    # The union g_b | g_{b+1} decides hub-skipping exactly as a wholesale
+    # expand would, but intra-bucket pairs are emitted once per bucket
+    # (when either adjacent union qualifies) and cross pairs once per
+    # qualifying boundary, instead of regenerating C(union, 2) per bucket.
     w = max(1, window_blocks)
     buckets: dict[tuple[str, int], set[str]] = {}
     for wallet, tb in idx.token_blocks.items():
         for token, blocks in tb.items():
             for blk, _ in blocks:
                 buckets.setdefault((token, blk // w), set()).add(wallet)
-    for (token, bkt), g in buckets.items():
-        expand(g | buckets.get((token, bkt + 1), set()))
+    prev_token, prev_bkt, prev_ok = None, -1, False
+    for (token, bkt), g in sorted(buckets.items()):
+        if token != prev_token or bkt != prev_bkt + 1:
+            prev_ok = False
+        nxt = buckets.get((token, bkt + 1))
+        union = g | nxt if nxt is not None else g
+        ok = len(union) <= max_group
+        if not ok:
+            skipped += 1
+        if (prev_ok or ok) and len(g) >= 2:
+            pairs.update(combinations(sorted(g), 2))
+        if ok and nxt:
+            pairs.update(
+                (x, y) if x < y else (y, x)
+                for x in g for y in nxt if x != y
+            )
+        prev_token, prev_bkt, prev_ok = token, bkt, ok
     return pairs, skipped
 
 
@@ -250,7 +299,11 @@ def find_hypotheses(
     pairs, skipped = candidate_pairs(idx)
     out = []
     for a, b in sorted(pairs):
-        h = _build(a, b, chain_id, _signals(a, b, idx, SAME_TOKEN_WINDOW_BLOCKS))
+        det = _detect(a, b, idx, SAME_TOKEN_WINDOW_BLOCKS, hypotheses_only=True)
+        shared, gaps, direct, pattern = det[0], det[1], det[2], det[3]
+        if bool(shared) + bool(gaps) + bool(direct) + pattern < 2:
+            continue
+        h = _build(a, b, chain_id, _materialize(a, b, idx, det, SAME_TOKEN_WINDOW_BLOCKS))
         if h:
             out.append(h)
     if stats is not None:
